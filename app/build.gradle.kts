@@ -47,6 +47,9 @@ dependencies {
     // ML Kit은 Task API를 쓰는데, 이게 있어야 코루틴에서 await()로 받을 수 있다
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-play-services:1.11.0")
 
+    // JVM에서 바로 돌아가는 유닛 테스트용 (에뮬레이터 불필요)
+    testImplementation("junit:junit:4.13.2")
+
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.activity.compose)
