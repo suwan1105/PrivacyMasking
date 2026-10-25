@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  촬영한 사진을 앱 캐시 폴더에 임시 저장하기 위한 경로 설정.
+  카메라 앱은 다른 프로세스라서, FileProvider 로 감싼 경로만 넘길 수 있다.
+-->
+<paths>
+    <cache-path name="captures" path="captures/" />
+</paths>
