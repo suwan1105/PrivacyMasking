@@ -5,6 +5,7 @@ import android.graphics.Rect
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.face.FaceDetection
 import com.google.mlkit.vision.face.FaceDetectorOptions
+import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.korean.KoreanTextRecognizerOptions
 import kotlinx.coroutines.async
@@ -14,7 +15,7 @@ import kotlinx.coroutines.tasks.await
 /**
  * 탐지된 영역 하나.
  * rect : 항상 "원본 이미지 좌표계" 기준 (축소 추론을 했어도 환산 후 값)
- * kind : "card" / "rrn" / "digits" / "face" — 통계와 로그에 쓴다
+ * kind : "card" / "rrn" / "digits" / "face"
  */
 data class Detection(val rect: Rect, val kind: String)
 
@@ -26,41 +27,41 @@ object Detector {
 
     private val faceDetector = FaceDetection.getClient(
         FaceDetectorOptions.Builder()
-            // 시연에서는 랜드마크·표정 분류가 필요 없고 속도가 중요하므로 FAST
             .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
             .build()
     )
 
+    /** ROI 를 잡을 때 블록 둘레에 줄 여유 (원본 픽셀) */
+    private const val ROI_PAD = 24
+
     /**
-     * @param useValidator true  = Luhn·형식 검증을 통과한 줄만 마스킹 (오탐 억제 ON)
-     *                     false = 숫자가 6개 이상인 줄은 전부 마스킹 (검증 미적용 대조군)
-     * @param level        최적화 단계. 축소 비율과 병렬 실행 여부가 여기서 결정된다.
+     * ROI 면적이 원본의 이 비율을 넘으면 2단계로 쪼개는 이득이 없다.
+     * 영수증을 화면에 꽉 채워 찍은 사진이 그런 경우로, 잘라 봐야 원본 전체와 같고
+     * 자르고 합치는 비용만 더 든다. 그럴 땐 원본 한 번으로 끝낸다.
      */
+    private const val ROI_AREA_LIMIT = 0.6f
+
     suspend fun detect(
         src: Bitmap,
         useValidator: Boolean,
         level: OptLevel = OptLevel.V0_BASELINE
+    ): List<Detection> =
+        if (level.twoStage) detectTwoStage(src, useValidator, level)
+        else detectSingle(src, useValidator, level)
+
+    // ── 한 번에 끝내는 경로 (V0~V3) ──────────────────────────────
+    private suspend fun detectSingle(
+        src: Bitmap,
+        useValidator: Boolean,
+        level: OptLevel
     ): List<Detection> {
-
         val scale = level.scale
-
-        // 1) 추론 입력 만들기 — scale<1 이면 축소본을 쓴다
-        val input = if (scale >= 1f) src else Bitmap.createScaledBitmap(
-            src,
-            (src.width * scale).toInt().coerceAtLeast(1),
-            (src.height * scale).toInt().coerceAtLeast(1),
-            true
-        )
-        // rotationDegrees = 0 : 이미 정방향으로 디코딩된 비트맵을 넣기 때문
+        val input = if (scale >= 1f) src else downscale(src, scale)
         val image = InputImage.fromBitmap(input, 0)
 
-        // 2) 두 모델 실행.
-        //    순차 실행에서는 문자 인식이 끝나야 얼굴 탐지가 시작되지만,
-        //    두 작업은 서로의 결과를 쓰지 않으므로 기다릴 이유가 없다.
-        //    ML Kit 은 각자 자기 스레드에서 돌기 때문에 동시에 던져 두고 함께 받으면
-        //    둘 중 긴 쪽의 시간만 들게 된다.
         val found = mutableListOf<Detection>()
         if (level.parallel) {
+            // 두 작업은 서로의 결과를 쓰지 않으므로 동시에 던져 두고 함께 받는다.
             coroutineScope {
                 val textJob = async { textRecognizer.process(image).await() }
                 val faceJob = async { faceDetector.process(image).await() }
@@ -72,21 +73,118 @@ object Detector {
             found += faceDetector.process(image).await().map { Detection(it.boundingBox, "face") }
         }
 
-        // 3) 축소본에서 나온 좌표를 원본 좌표로 환산.
-        //    이 환산을 빠뜨리면 마스킹이 엉뚱한 자리에 찍힌다.
         if (scale >= 1f) return found
+        // 축소본 좌표를 원본 기준으로 되돌린다. 빠뜨리면 박스가 엉뚱한 자리에 찍힌다.
         val inv = 1f / scale
-        return found.map { d ->
-            Detection(
-                Rect(
-                    (d.rect.left * inv).toInt(),
-                    (d.rect.top * inv).toInt(),
-                    (d.rect.right * inv).toInt(),
-                    (d.rect.bottom * inv).toInt()
-                ),
-                d.kind
-            )
+        return found.map { Detection(scaleRect(it.rect, inv), it.kind) }
+    }
+
+    // ── 2단계 경로 (V4) ─────────────────────────────────────────
+    /**
+     * 1단계는 축소본으로 "글자가 어디 있는지"만 본다. 읽어낸 내용은 쓰지 않는다.
+     * 2단계에서 그 영역만 원본에서 잘라 다시 읽고, 판정은 2단계 결과로만 한다.
+     * 최종 판정이 항상 원본 화질에서 이뤄지므로 축소로 인한 누락이 생기지 않는다.
+     *
+     * 얼굴은 OCR 보다 가벼워 쪼갤 이유가 없으므로 처음부터 원본에서 탐지한다.
+     */
+    private suspend fun detectTwoStage(
+        src: Bitmap,
+        useValidator: Boolean,
+        level: OptLevel
+    ): List<Detection> {
+        val scale = level.scale
+        val small = downscale(src, scale)
+        val inv = 1f / scale
+
+        val found = mutableListOf<Detection>()
+        var blocks: List<Rect> = emptyList()
+
+        coroutineScope {
+            val scanJob = async { textRecognizer.process(InputImage.fromBitmap(small, 0)).await() }
+            val faceJob = async { faceDetector.process(InputImage.fromBitmap(src, 0)).await() }
+
+            // 1단계: 줄이 아니라 블록 단위로 받는다. 블록이 줄보다 커서
+            // 작은 글씨도 덩어리로는 축소본에 남아 있을 가능성이 높다.
+            blocks = scanJob.await().textBlocks
+                .mapNotNull { it.boundingBox }
+                .map { scaleRect(it, inv) }
+
+            found += faceJob.await().map { Detection(it.boundingBox, "face") }
         }
+
+        if (blocks.isEmpty()) return found      // 글자가 없는 사진
+
+        val rois = mergeRects(blocks, ROI_PAD, src.width, src.height)
+        val roiArea = rois.sumOf { it.width().toLong() * it.height().toLong() }
+        val fullArea = src.width.toLong() * src.height.toLong()
+
+        if (roiArea > fullArea * ROI_AREA_LIMIT) {
+            // 글자가 화면 대부분을 덮고 있어 쪼개는 이득이 없다 → 원본 한 번으로
+            val whole = textRecognizer.process(InputImage.fromBitmap(src, 0)).await()
+            found += textDetections(whole, useValidator)
+            return found
+        }
+
+        // 2단계: ROI 만 원본 화질로 다시 읽는다
+        for (roi in rois) {
+            if (roi.width() < 8 || roi.height() < 8) continue
+            val crop = Bitmap.createBitmap(src, roi.left, roi.top, roi.width(), roi.height())
+            val text = textRecognizer.process(InputImage.fromBitmap(crop, 0)).await()
+            // 잘라낸 조각 안의 좌표이므로 ROI 의 왼쪽 위 좌표를 더해 원본 기준으로 옮긴다
+            found += textDetections(text, useValidator).map {
+                Detection(
+                    Rect(it.rect.left + roi.left, it.rect.top + roi.top,
+                        it.rect.right + roi.left, it.rect.bottom + roi.top),
+                    it.kind
+                )
+            }
+            crop.recycle()
+        }
+        small.recycle()
+        return found
+    }
+
+    // ── 공통 ────────────────────────────────────────────────────
+    private fun downscale(src: Bitmap, scale: Float): Bitmap =
+        Bitmap.createScaledBitmap(
+            src,
+            (src.width * scale).toInt().coerceAtLeast(1),
+            (src.height * scale).toInt().coerceAtLeast(1),
+            true
+        )
+
+    private fun scaleRect(r: Rect, f: Float) = Rect(
+        (r.left * f).toInt(), (r.top * f).toInt(),
+        (r.right * f).toInt(), (r.bottom * f).toInt()
+    )
+
+    /** 가까운 사각형끼리 합쳐 재판독할 영역 수를 줄인다 */
+    private fun mergeRects(rects: List<Rect>, pad: Int, w: Int, h: Int): List<Rect> {
+        val out = mutableListOf<Rect>()
+        for (r in rects) {
+            val e = Rect(
+                (r.left - pad).coerceIn(0, w), (r.top - pad).coerceIn(0, h),
+                (r.right + pad).coerceIn(0, w), (r.bottom + pad).coerceIn(0, h)
+            )
+            if (e.width() <= 0 || e.height() <= 0) continue
+            out += e
+        }
+        // 합치고 나면 또 겹칠 수 있으므로 더 합쳐질 게 없을 때까지 돈다
+        var changed = true
+        while (changed) {
+            changed = false
+            outer@ for (i in out.indices) {
+                for (j in i + 1 until out.size) {
+                    if (Rect.intersects(out[i], out[j])) {
+                        out[i].union(out[j])
+                        out.removeAt(j)
+                        changed = true
+                        break@outer
+                    }
+                }
+            }
+        }
+        return out
     }
 
     /**
@@ -94,10 +192,7 @@ object Detector {
      * 블록 단위로 하면 주변 문장까지 통째로 가려져 과잉 마스킹이 되고,
      * 단어 단위로 하면 카드번호가 토막나 Luhn 검증에 필요한 자릿수가 모이지 않는다.
      */
-    private fun textDetections(
-        text: com.google.mlkit.vision.text.Text,
-        useValidator: Boolean
-    ): List<Detection> {
+    private fun textDetections(text: Text, useValidator: Boolean): List<Detection> {
         val out = mutableListOf<Detection>()
         for (block in text.textBlocks) {
             for (line in block.lines) {
