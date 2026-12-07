@@ -53,6 +53,6 @@ enum class OptLevel(
         val baseline = V0_BASELINE
 
         /** 실제 사용 경로 — 정확도를 깎지 않는 조합 */
-        val recommended = V4_ROI
+        val recommended = V3_BOTH
     }
 }
