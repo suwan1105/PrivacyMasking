@@ -52,7 +52,7 @@ enum class OptLevel(
         /** 비교의 기준이 되는 단계 */
         val baseline = V0_BASELINE
 
-        /** 실제 사용 경로 — 정확도를 깎지 않는 조합 */
+        /** 실제 사용 경로 — 측정에서 가장 빨랐고 탐지 건수도 기준선과 같았던 조합 */
         val recommended = V3_BOTH
     }
 }
